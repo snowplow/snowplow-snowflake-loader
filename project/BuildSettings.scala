@@ -27,7 +27,9 @@ object BuildSettings {
 
   lazy val commonSettings = Seq(
     organization := "com.snowplowanalytics",
-    scalaVersion := "2.13.16",
+    scalaVersion := "2.13.18",
+    // Target Java 21 bytecode and restrict API to Java 21
+    scalacOptions += "-release:21",
     scalafmtConfig := file(".scalafmt.conf"),
     scalafmtOnCompile := false,
     addCompilerPlugin(Dependencies.betterMonadicFor),

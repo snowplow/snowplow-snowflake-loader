@@ -65,7 +65,7 @@ object PubsubConfigSpec {
   private val minimalConfig = Config[PubsubFactoryConfig, PubsubSourceConfig, PubsubSinkConfigM[Id]](
     input = PubsubSourceConfig(
       subscription            = PubsubSourceConfig.Subscription("myproject", "snowplow-enriched"),
-      parallelPullFactor      = 0.5,
+      parallelPullFactor      = 2.0,
       durationPerAckExtension = 15.seconds,
       minRemainingAckDeadline = 0.1,
       maxMessagesPerPull      = 1000,
@@ -142,7 +142,7 @@ object PubsubConfigSpec {
   private val extendedConfig = Config[PubsubFactoryConfig, PubsubSourceConfig, PubsubSinkConfigM[Id]](
     input = PubsubSourceConfig(
       subscription            = PubsubSourceConfig.Subscription("myproject", "snowplow-enriched"),
-      parallelPullFactor      = 0.5,
+      parallelPullFactor      = 2.0,
       durationPerAckExtension = 15.seconds,
       minRemainingAckDeadline = 0.1,
       maxMessagesPerPull      = 1000,

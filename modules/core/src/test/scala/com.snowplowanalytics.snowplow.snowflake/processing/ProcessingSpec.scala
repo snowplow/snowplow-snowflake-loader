@@ -19,7 +19,7 @@ import com.snowplowanalytics.snowplow.snowflake.{MockEnvironment, RuntimeService
 import com.snowplowanalytics.snowplow.snowflake.MockEnvironment.{Action, Mocks, Response}
 import com.snowplowanalytics.snowplow.streams.TokenedEvents
 import com.github.luben.zstd.ZstdOutputStream
-import com.snowplowanalytics.snowplow.streams.compression.{Compressor, DecompressionConfig, GzipCompressor, ZstdCompressor}
+import com.snowplowanalytics.snowplow.streams.compression.{CompressorFactory, DecompressionConfig}
 import fs2.{Chunk, Stream}
 import net.snowflake.ingest.utils.{ErrorCode, SFException}
 import org.specs2.Specification
@@ -37,7 +37,7 @@ class ProcessingSpec extends Specification with CatsEffect {
     Insert events to Snowflake and ack the events $e1
     Emit BadRows when there are badly formatted events $e2
     Write good batches and bad events when input contains both $e3
-    Alter the Snowflake table when the Channel reports missing columns $e4
+    Alter the Snowflake table when the Channel reports missing columns, then write again on a channel opened after the alter $e4
     Emit BadRows when the Channel reports a problem with the data $e5
     Abort processing and don't ack events when the Channel reports a runtime error $e6
     Reset the Channel when the Channel reports the channel has become invalid $e7
@@ -49,6 +49,7 @@ class ProcessingSpec extends Specification with CatsEffect {
     Decompress and insert gzip compressed events $e13
     Decompress and insert mixed plain, zstd, and gzip events $e14
     Fail an oversized decompressed record as a size violation and insert the rest $e15
+    Attribute each write failure to the event at its index in the rows written $e16
   """
 
   def e1 = {
@@ -146,8 +147,8 @@ class ProcessingSpec extends Specification with CatsEffect {
           Action.InitEventsTable,
           Action.OpenedChannel,
           Action.WroteRowsToSnowflake(1),
-          Action.ClosedChannel,
           Action.AlterTableAddedColumns(List("unstruct_event_xyz_1", "contexts_abc_2")),
+          Action.ClosedChannel,
           Action.OpenedChannel,
           Action.WroteRowsToSnowflake(1),
           Action.SetE2ELatencyMetric(42123.millis),
@@ -438,6 +439,44 @@ class ProcessingSpec extends Specification with CatsEffect {
     TestControl.executeEmbed(io)
   }
 
+  def e16 = {
+    val mocks = Mocks.default.copy(
+      channelResponses = List(
+        Response.Success(
+          Channel.WriteResult.WriteFailures(
+            List(
+              Channel.WriteFailure(1L, List("unstruct_event_xyz_1"), newSFException(ErrorCode.INVALID_FORMAT_ROW)),
+              Channel.WriteFailure(2L, List("unstruct_event_xyz_1"), newSFException(ErrorCode.INVALID_FORMAT_ROW)),
+              Channel.WriteFailure(3L, Nil, newSFException(ErrorCode.INVALID_FORMAT_ROW))
+            )
+          )
+        ),
+        Response.Success(
+          Channel.WriteResult.WriteFailures(
+            List(
+              Channel.WriteFailure(1L, Nil, newSFException(ErrorCode.INVALID_FORMAT_ROW))
+            )
+          )
+        )
+      )
+    )
+    runTest(inputEvents(count = 3, good()), mocks) { case (_, control) =>
+      for {
+        _ <- Processing.stream(control.environment).compile.drain
+        written <- control.writtenRows.get
+        sentToBad <- control.sentToBad.get
+      } yield {
+        val eventIds = written.map(_.map(_("event_id").toString))
+        val badRows  = sentToBad.map(new String(_, StandardCharsets.UTF_8))
+        val badIds   = eventIds.flatten.toSet.filter(id => badRows.exists(_.contains(id)))
+        (eventIds.map(_.size) must beEqualTo(Vector(6, 2))).toResult and
+          (eventIds(1).toSet must beEqualTo(Set(eventIds(0)(1), eventIds(0)(2)))).toResult and
+          (badRows.size must beEqualTo(2)).toResult and
+          (badIds must beEqualTo(Set(eventIds(0)(3), eventIds(1)(1)))).toResult
+      }
+    }
+  }
+
 }
 
 object ProcessingSpec {
@@ -484,25 +523,25 @@ object ProcessingSpec {
       TokenedEvents(serialized, token)
     }
 
-  private val zstdFactory = ZstdCompressor.factory(3)
-  private val gzipFactory = GzipCompressor.factory(6)
+  private val zstdFactory = CompressorFactory.zstd(3)
+  private val gzipFactory = CompressorFactory.gzip(6)
 
   def goodZstdCompressed(optCollectorTstamp: Option[Instant] = None): IO[TokenedEvents] =
-    mkEvents(2, optCollectorTstamp).map { case (ack, bytes) =>
-      TokenedEvents(Chunk(compress(zstdFactory, bytes)), ack)
+    mkEvents(2, optCollectorTstamp).flatMap { case (ack, bytes) =>
+      compress(zstdFactory, bytes).map(compressed => TokenedEvents(Chunk(compressed), ack))
     }
 
   def goodGzipCompressed(optCollectorTstamp: Option[Instant] = None): IO[TokenedEvents] =
-    mkEvents(2, optCollectorTstamp).map { case (ack, bytes) =>
-      TokenedEvents(Chunk(compress(gzipFactory, bytes)), ack)
+    mkEvents(2, optCollectorTstamp).flatMap { case (ack, bytes) =>
+      compress(gzipFactory, bytes).map(compressed => TokenedEvents(Chunk(compressed), ack))
     }
 
   def goodMixed(optCollectorTstamp: Option[Instant] = None): IO[TokenedEvents] =
-    mkEvents(3, optCollectorTstamp).map { case (ack, bytes) =>
-      val plain          = ByteBuffer.wrap(bytes(0))
-      val zstdCompressed = compress(zstdFactory, List(bytes(1)))
-      val gzipCompressed = compress(gzipFactory, List(bytes(2)))
-      TokenedEvents(Chunk(plain, zstdCompressed, gzipCompressed), ack)
+    mkEvents(3, optCollectorTstamp).flatMap { case (ack, bytes) =>
+      for {
+        zstdCompressed <- compress(zstdFactory, List(bytes(1)))
+        gzipCompressed <- compress(gzipFactory, List(bytes(2)))
+      } yield TokenedEvents(Chunk(ByteBuffer.wrap(bytes(0)), zstdCompressed, gzipCompressed), ack)
     }
 
   private def mkEvents(n: Int, optCollectorTstamp: Option[Instant]): IO[(Unique.Token, List[Array[Byte]])] =
@@ -516,13 +555,16 @@ object ProcessingSpec {
       (ack, bytes)
     }
 
-  private def compress(factory: Compressor.Factory, tsvBytes: List[Array[Byte]]): ByteBuffer = {
-    val compressor = factory.buildAndInitialize(1000000, 1)
-    tsvBytes.foreach { bytes =>
-      val _ = compressor.addRecord(bytes, 0, bytes.length)
+  private def compress(factory: CompressorFactory, tsvBytes: List[Array[Byte]]): IO[ByteBuffer] =
+    factory.resource[IO].use { compressor =>
+      IO {
+        compressor.reset(payloadVersion = 1, targetSize = 1000000)
+        tsvBytes.foreach { bytes =>
+          val _ = compressor.addRecord(bytes, 0, bytes.length)
+        }
+        compressor.result
+      }
     }
-    compressor.result
-  }
 
   def corruptZstdCompressed: IO[TokenedEvents] =
     IO.unique.map { token =>
@@ -547,11 +589,10 @@ object ProcessingSpec {
       id <- IO.randomUUID
       now <- IO.realTimeInstant
       collectorTstamp = optCollectorTstamp.fold(now)(identity)
-    } yield {
-      val goodTsv   = Event.minimal(id, collectorTstamp, "0.0.0", "0.0.0").toTsv.getBytes(StandardCharsets.UTF_8)
-      val oversized = Array.fill[Byte](oversizedBytes)('a'.toByte)
-      TokenedEvents(Chunk(compress(zstdFactory, List(goodTsv, oversized))), ack)
-    }
+      goodTsv         = Event.minimal(id, collectorTstamp, "0.0.0", "0.0.0").toTsv.getBytes(StandardCharsets.UTF_8)
+      oversized       = Array.fill[Byte](oversizedBytes)('a'.toByte)
+      compressed <- compress(zstdFactory, List(goodTsv, oversized))
+    } yield TokenedEvents(Chunk(compressed), ack)
 
   // Helper to create a SFException, and remove the stacktrace so we don't clutter our test logs.
   private def newSFException(errorCode: ErrorCode): SFException = {

@@ -34,12 +34,20 @@ import com.snowplowanalytics.snowplow.streams.{EventProcessingConfig, ListOfList
 import com.snowplowanalytics.snowplow.streams.compression.Decompression._
 import com.snowplowanalytics.snowplow.snowflake.{Environment, RuntimeService}
 import com.snowplowanalytics.snowplow.runtime.syntax.foldable._
-import com.snowplowanalytics.snowplow.runtime.processing.BatchUp
+import com.snowplowanalytics.snowplow.runtime.processing.{BatchUp, Coldswap}
 import com.snowplowanalytics.snowplow.loaders.transform.{BadRowsSerializer, Transform}
 
 object Processing {
 
   private implicit def logger[F[_]: Sync]: Logger[F] = Slf4jLogger.getLogger[F]
+
+  /**
+   * Snowflake's maximum identifier length, in characters, for both quoted and unquoted identifiers.
+   *
+   * @see
+   *   https://docs.snowflake.com/en/sql-reference/identifiers-syntax
+   */
+  private val MaxColumnNameLength: Int = 255
 
   def stream[F[_]: Async](env: Environment[F]): Stream[F, Nothing] = {
     val eventProcessingConfig = EventProcessingConfig(EventProcessingConfig.NoWindowing, env.metrics.setLatency)
@@ -113,13 +121,12 @@ object Processing {
   private object ParsedWriteResult {
     private def empty: ParsedWriteResult = ParsedWriteResult(Set.empty, Nil, Nil)
 
-    def buildFrom(events: ListOfList[EventWithTransform], writeFailures: List[Channel.WriteFailure]): ParsedWriteResult =
+    def buildFrom(written: IndexedSeq[EventWithTransform], writeFailures: List[Channel.WriteFailure]): ParsedWriteResult =
       if (writeFailures.isEmpty)
         empty
       else {
-        val indexed = events.copyToIndexedSeq
         writeFailures.foldLeft(ParsedWriteResult.empty) { case (ParsedWriteResult(extraCols, eventsWithExtraCols, unexpected), failure) =>
-          val event = fastGetByIndex(indexed, failure.index)
+          val event = fastGetByIndex(written, failure.index)
           if (failure.extraCols.nonEmpty)
             ParsedWriteResult(extraCols ++ failure.extraCols, event :: eventsWithExtraCols, unexpected)
           else
@@ -201,7 +208,15 @@ object Processing {
       .traverseSeparateUnordered(events) { event =>
         Sync[F].delay {
           Transform
-            .transformEventUnstructured[AnyRef](badProcessor, SnowflakeCaster, SnowflakeJsonFolder, event, schemasToSkip)
+            .transformEventUnstructured[AnyRef](
+              badProcessor,
+              SnowflakeCaster,
+              _.foldWith(SnowflakeJsonFolder),
+              event,
+              schemasToSkip,
+              MaxColumnNameLength,
+              useShortPrefixes = false
+            )
             .map { namedValues =>
               val map = namedValues
                 .map { case Caster.NamedValue(k, v) =>
@@ -226,30 +241,35 @@ object Processing {
         } yield batch
       }
 
+  /**
+   * @param handleFailures
+   *   Receives the lease of the channel that was written to, the events in the order they were
+   *   written, and the write failures, whose `index` refers to a position in those events. It runs
+   *   while the lease is held, so it must not call `opened` on the channel provider.
+   */
   private def withWriteAttempt[F[_]: Sync](
     env: Environment[F],
     channelProvider: Channel.Provider[F],
     batch: BatchAfterTransform
   )(
-    handleFailures: List[Channel.WriteFailure] => F[BatchAfterTransform]
+    handleFailures: (Coldswap.Lease[F, Channel[F]], IndexedSeq[EventWithTransform], List[Channel.WriteFailure]) => F[BatchAfterTransform]
   ): F[BatchAfterTransform] = {
     val attempt: F[BatchAfterTransform] =
       if (batch.toBeInserted.isEmpty)
         batch.pure[F]
       else {
-        val toBeInserted = batch.toBeInserted.asIterable.map(_._2).toVector
+        val toBeInserted = batch.toBeInserted.copyToIndexedSeq
+        val rows         = toBeInserted.map(_._2).toVector
         Sync[F].untilDefinedM {
-          channelProvider.opened
-            .use { channel =>
-              channel.write(toBeInserted)
-            }
-            .flatMap {
+          channelProvider.opened.use { lease =>
+            lease.value.write(rows).flatMap {
               case Channel.WriteResult.ChannelIsInvalid =>
-                // Reset the channel and immediately try again
-                channelProvider.closed.use_.as(none)
+                // The channel is replaced at the next `opened`, once this lease is released
+                lease.invalidate.as(none)
               case Channel.WriteResult.WriteFailures(notWritten) =>
-                handleFailures(notWritten).map(Some(_))
+                handleFailures(lease, toBeInserted, notWritten).map(Some(_))
             }
+          }
         }
       }
 
@@ -271,11 +291,11 @@ object Processing {
     channelProvider: Channel.Provider[F],
     batch: BatchAfterTransform
   ): F[BatchAfterTransform] =
-    withWriteAttempt(env, channelProvider, batch) { notWritten =>
-      val parsedResult = ParsedWriteResult.buildFrom(batch.toBeInserted, notWritten)
+    withWriteAttempt(env, channelProvider, batch) { (lease, written, notWritten) =>
+      val parsedResult = ParsedWriteResult.buildFrom(written, notWritten)
       for {
         _ <- abortIfFatalException[F](parsedResult.unexpectedFailures)
-        _ <- handleSchemaEvolution(env, channelProvider, parsedResult.extraColsRequired)
+        _ <- handleSchemaEvolution(env, lease, parsedResult.extraColsRequired)
       } yield {
         val moreBad = parsedResult.unexpectedFailures.map { case (event, sfe) =>
           badRowFromEnqueueFailure(badProcessor, event, sfe)
@@ -299,13 +319,8 @@ object Processing {
     channelProvider: Channel.Provider[F],
     batch: BatchAfterTransform
   ): F[BatchAfterTransform] =
-    withWriteAttempt(env, channelProvider, batch) { notWritten =>
-      val mapped = notWritten match {
-        case Nil => Nil
-        case more =>
-          val indexed = batch.toBeInserted.copyToIndexedSeq
-          more.map(f => (fastGetByIndex(indexed, f.index)._1, f.cause))
-      }
+    withWriteAttempt(env, channelProvider, batch) { (_, written, notWritten) =>
+      val mapped = notWritten.map(f => (fastGetByIndex(written, f.index)._1, f.cause))
       abortIfFatalException[F](mapped).as {
         val moreBad = mapped.map { case (event, sfe) =>
           badRowFromEnqueueFailure(badProcessor, event, sfe)
@@ -358,19 +373,21 @@ object Processing {
 
   /**
    * Alters the table to add any columns that were present in the Events but not currently in the
-   * table
+   * table, then invalidates the channel that found them missing.
+   *
+   * A Snowflake channel does not see columns added after it was opened, so the next write must use
+   * a channel opened after the ALTER. Invalidating the lease guarantees that: the next `opened`
+   * waits for every holder to release it, then closes it and opens a new one.
    */
   private def handleSchemaEvolution[F[_]: Sync](
     env: Environment[F],
-    channelProvider: Channel.Provider[F],
+    lease: Coldswap.Lease[F, Channel[F]],
     extraColsRequired: Set[String]
   ): F[Unit] =
     if (extraColsRequired.isEmpty)
       ().pure[F]
     else
-      channelProvider.closed.surround {
-        env.tableManager.addColumns(extraColsRequired.toList)
-      }
+      env.tableManager.addColumns(extraColsRequired.toList) *> lease.invalidate
 
   private def sendFailedEvents[F[_]: Sync](
     env: Environment[F],
@@ -379,9 +396,9 @@ object Processing {
     _.evalTap { batch =>
       if (batch.badAccumulated.nonEmpty) {
         val serialized =
-          batch.badAccumulated.mapUnordered(badRow => BadRowsSerializer.withMaxSize(badRow, badRowProcessor, env.badRowMaxSize))
+          batch.badAccumulated.map(badRow => BadRowsSerializer.withMaxSize(badRow, badRowProcessor, env.badRowMaxSize))
         env.badSink
-          .sinkSimple(serialized)
+          .sinkSimple(serialized.view)
           .onError { _ =>
             env.appHealth.beUnhealthyForRuntimeService(RuntimeService.BadSink)
           }
@@ -390,7 +407,8 @@ object Processing {
 
   private def sendMetrics[F[_]: Applicative](env: Environment[F]): Pipe[F, BatchAfterTransform, BatchAfterTransform] =
     _.evalTap { batch =>
-      env.metrics.addGood(batch.origBatchCount - batch.badAccumulated.size) *> env.metrics.addBad(batch.badAccumulated.size)
+      val countBad = batch.badAccumulated.size.toLong
+      env.metrics.addGood(batch.origBatchCount - countBad) *> env.metrics.addBad(countBad)
     }
 
   private def emitTokens[F[_]]: Pipe[F, BatchAfterTransform, Unique.Token] =

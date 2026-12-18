@@ -14,15 +14,7 @@ import cats.effect.IO
 import cats.effect.kernel.{Ref, Resource, Unique}
 import com.snowplowanalytics.snowplow.runtime.{AppHealth, AppInfo}
 import com.snowplowanalytics.snowplow.runtime.processing.Coldswap
-import com.snowplowanalytics.snowplow.streams.{
-  EventProcessingConfig,
-  EventProcessor,
-  ListOfList,
-  Sink,
-  Sinkable,
-  SourceAndAck,
-  TokenedEvents
-}
+import com.snowplowanalytics.snowplow.streams.{EventProcessingConfig, EventProcessor, Sink, Sinkable, SourceAndAck, TokenedEvents}
 import com.snowplowanalytics.snowplow.streams.compression.DecompressionConfig
 import com.snowplowanalytics.snowplow.snowflake.processing.{Channel, TableManager}
 import fs2.Stream
@@ -30,7 +22,18 @@ import org.http4s.client.Client
 
 import scala.concurrent.duration.{DurationInt, FiniteDuration}
 
-case class MockEnvironment(state: Ref[IO, Vector[MockEnvironment.Action]], environment: Environment[IO])
+/**
+ * @param writtenRows
+ *   The rows of every write attempt that reached the channel, in the order they were written
+ * @param sentToBad
+ *   Every serialized bad row that reached the bad sink
+ */
+case class MockEnvironment(
+  state: Ref[IO, Vector[MockEnvironment.Action]],
+  environment: Environment[IO],
+  writtenRows: Ref[IO, Vector[Vector[Map[String, AnyRef]]]],
+  sentToBad: Ref[IO, Vector[Array[Byte]]]
+)
 
 object MockEnvironment {
 
@@ -55,14 +58,16 @@ object MockEnvironment {
   def build(inputs: List[TokenedEvents], mocks: Mocks): Resource[IO, MockEnvironment] =
     for {
       state <- Resource.eval(Ref[IO].of(Vector.empty[Action]))
+      writtenRows <- Resource.eval(Ref[IO].of(Vector.empty[Vector[Map[String, AnyRef]]]))
+      sentToBad <- Resource.eval(Ref[IO].of(Vector.empty[Array[Byte]]))
       source = testSourceAndAck(inputs, state)
-      channelResource <- Resource.eval(testChannel(mocks.channelResponses, state))
+      channelResource <- Resource.eval(testChannel(mocks.channelResponses, state, writtenRows))
       channelColdswap <- Coldswap.make(channelResource)
     } yield {
       val env = Environment(
         appInfo      = appInfo,
         source       = source,
-        badSink      = testBadSink(mocks.badSinkResponse, state),
+        badSink      = testBadSink(mocks.badSinkResponse, state, sentToBad),
         httpClient   = testHttpClient,
         tableManager = testTableManager(state),
         channels     = Vector(channelColdswap),
@@ -78,7 +83,7 @@ object MockEnvironment {
         badRowMaxSize  = 1000000,
         decompression  = mocks.decompression
       )
-      MockEnvironment(state, env)
+      MockEnvironment(state, env, writtenRows, sentToBad)
     }
 
   final case class Mocks(
@@ -132,14 +137,18 @@ object MockEnvironment {
         IO.pure(None)
     }
 
-  private def testBadSink(mockedResponse: Response[Unit], state: Ref[IO, Vector[Action]]): Sink[IO] =
+  private def testBadSink(
+    mockedResponse: Response[Unit],
+    state: Ref[IO, Vector[Action]],
+    sentToBad: Ref[IO, Vector[Array[Byte]]]
+  ): Sink[IO] =
     new Sink[IO] {
       def isHealthy: IO[Boolean] = IO.pure(true)
 
-      def sink(batch: ListOfList[Sinkable]): IO[Unit] =
+      def sink(batch: Iterable[Sinkable]): IO[Unit] =
         mockedResponse match {
           case Response.Success(_) =>
-            state.update(_ :+ SentToBad(batch.asIterable.size))
+            sentToBad.update(_ ++ batch.map(_.bytes)) *> state.update(_ :+ SentToBad(batch.size))
           case Response.ExceptionThrown(value) =>
             IO.raiseError(value)
         }
@@ -151,7 +160,8 @@ object MockEnvironment {
 
   private def testChannel(
     mockedResponses: List[Response[Channel.WriteResult]],
-    actionRef: Ref[IO, Vector[Action]]
+    actionRef: Ref[IO, Vector[Action]],
+    writtenRows: Ref[IO, Vector[Vector[Map[String, AnyRef]]]]
   ): IO[Resource[IO, Channel[IO]]] =
     Ref[IO].of(mockedResponses).map { responses =>
       val make = actionRef.update(_ :+ OpenedChannel).as {
@@ -164,7 +174,7 @@ object MockEnvironment {
                           }
               writeResult <- response match {
                                case success: Response.Success[Channel.WriteResult] =>
-                                 updateActions(actionRef, rows, success) *> IO(success.value)
+                                 writtenRows.update(_ :+ rows) *> updateActions(actionRef, rows, success) *> IO(success.value)
                                case Response.ExceptionThrown(ex) =>
                                  IO.raiseError(ex)
                              }
